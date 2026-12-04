@@ -24,10 +24,18 @@ Analyst > Streamlit UI > Foundation Model (hypothesis > SQL)
                        > Delta Table (hunt board state)
 ```
 
-- **Auth**: `Config()` handles everything through Databricks Apps OAuth. Zero credentials in code.
+- **Auth**: `Config()` handles everything through Databricks Apps OAuth. Zero credentials in code. Every query runs as the app's service principal, so all users see what that service principal sees. Per-user access needs [Databricks Apps user authorization](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/auth) (next step).
 - **Compute**: Serverless SQL Warehouse. Scales to zero, no cluster management.
 - **AI**: Foundation Model endpoint (`databricks-meta-llama-3-3-70b-instruct`). Pay-per-token, no deployment needed.
-- **Governance**: Unity Catalog row/column filters. The app doesn't manage permissions, Delta does.
+- **Governance**: Unity Catalog grants and row/column filters decide what the service principal can read. The app doesn't manage permissions.
+
+## Guardrails
+
+- The generated SQL is never run automatically: the analyst reviews and runs it.
+- Before a query from the workspace reaches the warehouse, the app rejects anything that is not a single `SELECT` / `WITH ... SELECT` with no write or session keywords. This is a cheap pre-check, not the security boundary: the boundary is the service principal having only `SELECT` on telemetry.
+- User input (entity, dates, hunt titles and notes) is sent as native named parameters, never formatted into SQL. The only formatted values are table names from app config, plus the workspace table name, which must be a plain `catalog.schema.table` identifier.
+- The analyst on a hunt comes from the `X-Forwarded-Email` header that Databricks Apps sets, not from a form field.
+- SQL errors are shown as errors. Demo data appears only in demo mode, never as a fallback for a failed or empty query.
 
 ## Deploy
 
@@ -37,7 +45,14 @@ Analyst > Streamlit UI > Foundation Model (hypothesis > SQL)
 4. Set `EVENTS_TABLE` to your security telemetry table
 5. Start the app
 
-The app runs in **demo mode** with synthetic data when `WAREHOUSE_ID` is not set. Useful for showing the concept without a live environment.
+The app runs in **demo mode** with synthetic data when `WAREHOUSE_ID` is not set (or no Databricks credentials are available). Useful for showing the concept without a live environment. In demo mode hunts are not persisted.
+
+Run locally in demo mode:
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
 
 ## Configuration
 
@@ -53,7 +68,17 @@ The app runs in **demo mode** with synthetic data when `WAREHOUSE_ID` is not set
 - Databricks workspace with Unity Catalog
 - Serverless SQL Warehouse
 - Foundation Model endpoint access
-- `MODIFY` + `SELECT` grants on the hunts table
+- Grants for the app's service principal:
+
+```sql
+GRANT USE CATALOG ON CATALOG security TO `<app-sp-application-id>`;
+GRANT USE SCHEMA, SELECT ON SCHEMA security.events TO `<app-sp-application-id>`;
+-- hunts table: create once, then read/write only
+GRANT USE SCHEMA, CREATE TABLE ON SCHEMA security.hunts TO `<app-sp-application-id>`;
+GRANT SELECT, MODIFY ON TABLE security.hunts.board TO `<app-sp-application-id>`;
+```
+
+  plus `CAN USE` on the SQL warehouse and `CAN QUERY` on the LLM endpoint (add both as app resources). If you create the hunts table yourself, drop `CREATE TABLE`.
 
 ## Blog post
 

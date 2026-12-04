@@ -10,9 +10,14 @@ Three pages:
 Deploy:
   Upload app.py, app.yaml, requirements.txt to Databricks workspace.
   Set WAREHOUSE_ID and HUNTS_TABLE in app.yaml env section.
+
+Identity: every query runs as the app's service principal (Config() picks it
+up in Databricks Apps). Grant it SELECT on the telemetry tables and MODIFY on
+the hunts table only. Per-user access needs Databricks Apps user authorization.
 """
 
 import os
+import re
 import json
 import streamlit as st
 import pandas as pd
@@ -24,12 +29,16 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.serving import ChatMessage, ChatMessageRole
 
 # ── Config ────────────────────────────────────────────────────────────────────
-cfg          = Config()  # auto-configured in Databricks Apps
+try:
+    cfg = Config()  # auto-configured in Databricks Apps
+except Exception:
+    cfg = None      # no Databricks credentials (local demo run)
 WAREHOUSE_ID = os.getenv("WAREHOUSE_ID", "")
 HTTP_PATH    = f"/sql/1.0/warehouses/{WAREHOUSE_ID}"
 LLM_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-meta-llama-3-3-70b-instruct")
 EVENTS_TABLE = os.getenv("EVENTS_TABLE", "security.events.network_connections")
 HUNTS_TABLE  = os.getenv("HUNTS_TABLE",  "security.hunts.board")
+DEMO_MODE    = not WAREHOUSE_ID or cfg is None  # synthetic data only when no warehouse is configured
 
 # ── Streamlit page config ─────────────────────────────────────────────────────
 st.set_page_config(
@@ -53,28 +62,96 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# ── SQL connection (cached per session) ───────────────────────────────────────
+# ── SQL connection (one shared connection for the whole app process) ─────────
+# st.cache_resource is global, not per user session: all users share this
+# connection and therefore the app service principal's identity.
 @st.cache_resource
 def get_conn():
-    if not WAREHOUSE_ID:
-        return None
+    if DEMO_MODE:
+        return None  # triggers demo mode throughout the app
     return sql.connect(
         server_hostname=cfg.host,
         http_path=HTTP_PATH,
         credentials_provider=lambda: cfg.authenticate,
     )
 
-def run_sql(query: str) -> pd.DataFrame:
+def run_sql(query: str, params: dict | None = None) -> pd.DataFrame | None:
+    """Run a query. Returns None on error (already shown to the user) or in
+    demo mode, an empty DataFrame when the query matched nothing.
+    User-supplied values go in `params` (native named parameters), never into
+    the query string."""
     conn = get_conn()
     if conn is None:
-        return pd.DataFrame()
+        return None
     try:
         with conn.cursor() as cur:
-            cur.execute(query)
+            cur.execute(query, params or {})
             return cur.fetchall_arrow().to_pandas()
     except Exception as e:
         st.error(f"SQL error: {e}")
-        return pd.DataFrame()
+        return None
+
+def execute(statement: str, params: dict | None = None) -> bool:
+    """Run a statement that returns no rows (DDL, MERGE)."""
+    conn = get_conn()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(statement, params or {})
+        return True
+    except Exception as e:
+        st.error(f"SQL error: {e}")
+        return False
+
+# ── Guardrails ────────────────────────────────────────────────────────────────
+# Table names cannot be bound as parameters, so anything formatted into SQL
+# must be a plain catalog.schema.table identifier.
+_IDENT = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,2}$")
+
+def valid_table_name(name: str) -> bool:
+    return bool(_IDENT.match(name.strip()))
+
+_WRITE_KEYWORDS = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|MERGE|DROP|CREATE|ALTER|TRUNCATE|REPLACE|GRANT|"
+    r"REVOKE|COPY|OPTIMIZE|VACUUM|RESTORE|CALL|EXECUTE|SET|RESET|USE|REFRESH|"
+    r"MSCK|CACHE|UNCACHE|LOAD|INSTALL|PUT|REMOVE)\b",
+    re.IGNORECASE,
+)
+
+def _strip_sql(query: str) -> str:
+    query = re.sub(r"/\*.*?\*/", " ", query, flags=re.DOTALL)  # block comments
+    query = re.sub(r"--[^\n]*", " ", query)                    # line comments
+    query = re.sub(r"'(?:[^'\\]|\\.|'')*'", "''", query)       # string literals
+    query = re.sub(r'"(?:[^"\\]|\\.)*"', '""', query)
+    return query.strip().rstrip(";").strip()
+
+def is_read_only_select(query: str) -> tuple[bool, str]:
+    """Cheap pre-check before anything from the query box reaches the
+    warehouse: a single SELECT (or WITH ... SELECT) statement with no write or
+    session keywords. Not a security boundary: the service principal's
+    SELECT-only grants on telemetry are. This stops obvious mistakes and
+    manipulated LLM output early."""
+    q = _strip_sql(query)
+    if not q:
+        return False, "Query is empty."
+    if ";" in q:
+        return False, "Only a single statement is allowed."
+    first = q.split(None, 1)[0].upper()
+    if first not in ("SELECT", "WITH"):
+        return False, "Only SELECT queries can be run from the workspace."
+    m = _WRITE_KEYWORDS.search(q)
+    if m:
+        return False, f"Keyword `{m.group(1).upper()}` is not allowed in a hunting query."
+    return True, ""
+
+def current_analyst() -> str:
+    """Identity of the signed-in user, from the header Databricks Apps adds
+    to every request. Never taken from a form field."""
+    try:
+        return st.context.headers.get("X-Forwarded-Email") or "unknown"
+    except Exception:
+        return "unknown"
 
 # ── LLM: hypothesis → SQL ─────────────────────────────────────────────────────
 @st.cache_resource
@@ -88,7 +165,7 @@ def hypothesis_to_sql(hypothesis: str, table: str) -> str:
             f"  {r['col_name']} {r['data_type']}"
             for _, r in schema_df.iterrows()
             if not str(r.get("col_name","")).startswith("#")
-        ) if not schema_df.empty else "event_time TIMESTAMP, src_host STRING, dst_ip STRING, dst_port INT, bytes_sent BIGINT, user STRING, source STRING, event_type STRING, details STRING, risk STRING, entity STRING, entity_type STRING"
+        ) if schema_df is not None and not schema_df.empty else "event_time TIMESTAMP, src_host STRING, dst_ip STRING, dst_port INT, bytes_sent BIGINT, user STRING, source STRING, event_type STRING, details STRING, risk STRING, entity STRING, entity_type STRING"
 
         w = get_workspace_client()
         resp = w.serving_endpoints.query(
@@ -144,8 +221,13 @@ GROUP BY 1, 2, 3
 ORDER BY total_bytes DESC"""
 
 # ── Hunt persistence ──────────────────────────────────────────────────────────
-def ensure_hunts_table():
-    run_sql(f"""
+HUNT_COLUMNS = ["id", "title", "status", "analyst", "tags", "note", "updated", "progress"]
+
+@st.cache_resource
+def ensure_hunts_table() -> bool:
+    """Create the hunts table once per app process (HUNTS_TABLE comes from
+    app config, not from users)."""
+    return execute(f"""
         CREATE TABLE IF NOT EXISTS {HUNTS_TABLE} (
             id       STRING,
             title    STRING,
@@ -159,40 +241,47 @@ def ensure_hunts_table():
     """)
 
 def load_hunts() -> pd.DataFrame:
-    try:
-        df = run_sql(f"SELECT * FROM {HUNTS_TABLE} ORDER BY updated DESC")
-        if not df.empty:
-            return df
-    except Exception:
-        pass
-    return _demo_hunts_df()
+    if DEMO_MODE:
+        return _demo_hunts_df()
+    ensure_hunts_table()
+    df = run_sql(f"SELECT * FROM {HUNTS_TABLE} ORDER BY updated DESC")
+    return df if df is not None else pd.DataFrame(columns=HUNT_COLUMNS)
 
-def save_hunt(hunt: dict):
-    tags_str = json.dumps(hunt.get("tags", []))
-    run_sql(f"""
+def save_hunt(hunt: dict) -> bool:
+    """Upsert one hunt. Free text (title, note) is sent as named parameters,
+    separately from the query text, so it can never change the statement.
+    HUNTS_TABLE comes from app config, so it is the only formatted value."""
+    if DEMO_MODE:
+        st.info("Demo mode: hunts are not persisted.")
+        return False
+    ensure_hunts_table()
+    return execute(
+        f"""
         MERGE INTO {HUNTS_TABLE} AS t
-        USING (SELECT '{hunt["id"]}' AS id) AS s ON t.id = s.id
+        USING (SELECT :id AS id) AS s ON t.id = s.id
         WHEN MATCHED THEN UPDATE SET
-            title    = '{hunt["title"].replace("'","''")}',
-            status   = '{hunt["status"]}',
-            analyst  = '{hunt.get("analyst","")}',
-            tags     = '{tags_str}',
-            note     = '{hunt.get("note","").replace("'","''")}',
-            updated  = '{datetime.now().strftime("%Y-%m-%d")}',
-            progress = {hunt.get("progress", 0)}
+            title    = :title,
+            status   = :status,
+            analyst  = :analyst,
+            tags     = :tags,
+            note     = :note,
+            updated  = CAST(current_date() AS STRING),
+            progress = :progress
         WHEN NOT MATCHED THEN INSERT
             (id, title, status, analyst, tags, note, updated, progress)
-        VALUES (
-            '{hunt["id"]}',
-            '{hunt["title"].replace("'","''")}',
-            '{hunt["status"]}',
-            '{hunt.get("analyst","")}',
-            '{tags_str}',
-            '{hunt.get("note","").replace("'","''")}',
-            '{datetime.now().strftime("%Y-%m-%d")}',
-            {hunt.get("progress", 0)}
-        )
-    """)
+        VALUES (:id, :title, :status, :analyst, :tags, :note,
+                CAST(current_date() AS STRING), :progress)
+        """,
+        {
+            "id":       hunt["id"],
+            "title":    hunt["title"],
+            "status":   hunt["status"],
+            "analyst":  current_analyst(),
+            "tags":     json.dumps(hunt.get("tags", [])),
+            "note":     hunt.get("note", ""),
+            "progress": int(hunt.get("progress", 0)),
+        },
+    )
 
 def _demo_hunts_df() -> pd.DataFrame:
     return pd.DataFrame([
@@ -202,6 +291,15 @@ def _demo_hunts_df() -> pd.DataFrame:
         {"id":"HNT-2026-039","title":"Large volume DNS TXT queries — possible DNS tunneling","status":"hypothesis","analyst":"m.derela","tags":'["exfiltration","dns"]',"note":"","updated":"2026-03-12","progress":0},
         {"id":"HNT-2026-028","title":"Encoded PowerShell execution from finance workstations","status":"confirmed","analyst":"m.derela","tags":'["confirmed IOC","IR open"]',"note":"Host isolated. IR-2026-089 opened.","updated":"2026-03-11","progress":100},
         {"id":"HNT-2026-031","title":"Spike in failed SSH attempts on bastion hosts","status":"dismissed","analyst":"p.wiśniewski","tags":'["false positive","network"]',"note":"Vendor scanner. Whitelisted.","updated":"2026-03-10","progress":0},
+    ])
+
+def _demo_results_df() -> pd.DataFrame:
+    return pd.DataFrame([
+        {"src_host":"fin-ws-0471","dst_ip":"185.220.101.47","dst_port":4444,"connection_count":23,"total_bytes":1258291,"first_seen":"2026-03-10 02:14:33","risk":"HIGH"},
+        {"src_host":"dc-svc-prod-03","dst_ip":"104.21.45.189","dst_port":443,"connection_count":7,"total_bytes":867328,"first_seen":"2026-03-11 03:02:11","risk":"HIGH"},
+        {"src_host":"analytics-node-12","dst_ip":"91.108.4.183","dst_port":443,"connection_count":4,"total_bytes":421888,"first_seen":"2026-03-12 04:51:07","risk":"MED"},
+        {"src_host":"fin-ws-0388","dst_ip":"172.67.68.22","dst_port":80,"connection_count":3,"total_bytes":205824,"first_seen":"2026-03-12 02:38:44","risk":"MED"},
+        {"src_host":"kafka-broker-02","dst_ip":"13.32.204.14","dst_port":443,"connection_count":2,"total_bytes":90112,"first_seen":"2026-03-13 04:12:01","risk":"LOW"},
     ])
 
 def _demo_timeline_df(entity: str) -> pd.DataFrame:
@@ -229,12 +327,12 @@ def sidebar() -> str:
         )
 
         st.divider()
-        connected = bool(WAREHOUSE_ID)
+        connected = not DEMO_MODE
         if connected:
             st.success(f"● Warehouse ready", icon="✅")
         else:
             st.warning("No WAREHOUSE_ID — demo mode", icon="⚠️")
-        st.caption(f"`{cfg.host[:40]}...`" if cfg.host else "host not set")
+        st.caption(f"`{cfg.host[:40]}...`" if cfg and cfg.host else "host not set")
 
     return page
 
@@ -255,7 +353,11 @@ def page_workspace():
         with col_table:
             table = st.text_input("table", value=EVENTS_TABLE, label_visibility="collapsed")
         with col_btn:
-            generate = st.button("Generate SQL →", type="primary", use_container_width=True)
+            generate = st.button("Generate SQL →", type="primary", width="stretch")
+
+    if generate and not valid_table_name(table):
+        st.error("Table must be a plain `catalog.schema.table` name.")
+        generate = False
 
     if generate:
         with st.spinner("Translating hypothesis to SQL..."):
@@ -281,17 +383,18 @@ def page_workspace():
                 st.caption(f"model: `{LLM_ENDPOINT}`")
 
         if run:
-            with st.spinner("Running on warehouse..."):
-                df = run_sql(st.session_state["sql"])
-                if df.empty:
-                    df = pd.DataFrame([
-                        {"src_host":"fin-ws-0471","dst_ip":"185.220.101.47","dst_port":4444,"connection_count":23,"total_bytes":1258291,"first_seen":"2026-03-10 02:14:33","risk":"HIGH"},
-                        {"src_host":"dc-svc-prod-03","dst_ip":"104.21.45.189","dst_port":443,"connection_count":7,"total_bytes":867328,"first_seen":"2026-03-11 03:02:11","risk":"HIGH"},
-                        {"src_host":"analytics-node-12","dst_ip":"91.108.4.183","dst_port":443,"connection_count":4,"total_bytes":421888,"first_seen":"2026-03-12 04:51:07","risk":"MED"},
-                        {"src_host":"fin-ws-0388","dst_ip":"172.67.68.22","dst_port":80,"connection_count":3,"total_bytes":205824,"first_seen":"2026-03-12 02:38:44","risk":"MED"},
-                        {"src_host":"kafka-broker-02","dst_ip":"13.32.204.14","dst_port":443,"connection_count":2,"total_bytes":90112,"first_seen":"2026-03-13 04:12:01","risk":"LOW"},
-                    ])
-                st.session_state["results"] = df
+            ok, reason = is_read_only_select(st.session_state["sql"])
+            if DEMO_MODE:
+                st.session_state["results"] = _demo_results_df()
+            elif not ok:
+                st.error(f"Query rejected: {reason}")
+                st.session_state["results"] = None
+            else:
+                with st.spinner("Running on warehouse..."):
+                    df = run_sql(st.session_state["sql"])
+                if df is not None and df.empty:
+                    st.info("Query returned no rows.")
+                st.session_state["results"] = df if df is not None and not df.empty else None
 
         if save_hyp:
             h = st.session_state.get("hypothesis", hypothesis)
@@ -299,14 +402,12 @@ def page_workspace():
                 "id": f"HNT-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
                 "title": h[:120],
                 "status": "hypothesis",
-                "analyst": "current_user",
                 "tags": [],
                 "note": "Saved from Hunt Workspace.",
-                "updated": datetime.now().strftime("%Y-%m-%d"),
                 "progress": 0,
             }
-            save_hunt(hunt)
-            st.success(f"Saved as {hunt['id']}")
+            if save_hunt(hunt):
+                st.success(f"Saved as {hunt['id']}")
 
     if "results" in st.session_state and st.session_state["results"] is not None:
         df = st.session_state["results"]
@@ -314,7 +415,7 @@ def page_workspace():
 
         cols_to_show = [c for c in df.columns if c != "risk"]
         display_df = df[cols_to_show].copy()
-        st.dataframe(display_df, use_container_width=True, hide_index=True)
+        st.dataframe(display_df, width="stretch", hide_index=True)
 
         if "src_host" in df.columns:
             st.markdown("**Pivot to Entity Timeline:**")
@@ -339,14 +440,12 @@ def page_workspace():
                     "id": f"HNT-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
                     "title": st.session_state.get("hypothesis", "Hunt")[:120],
                     "status": "hypothesis",
-                    "analyst": "current_user",
                     "tags": [],
                     "note": f"{len(df)} rows matched.",
-                    "updated": datetime.now().strftime("%Y-%m-%d"),
                     "progress": 0,
                 }
-                save_hunt(hunt)
-                st.success(f"Saved as {hunt['id']}")
+                if save_hunt(hunt):
+                    st.success(f"Saved as {hunt['id']}")
 
 # ── Page: Entity Timeline ─────────────────────────────────────────────────────
 def page_timeline():
@@ -367,20 +466,31 @@ def page_timeline():
         dto    = st.date_input("To",   value=datetime.now())
     with col5:
         st.markdown("<br>", unsafe_allow_html=True)
-        load   = st.button("Load", type="primary", use_container_width=True)
+        load   = st.button("Load", type="primary", width="stretch")
 
     if load or default_entity != "fin-ws-0471":
-        df = run_sql(f"""
-            SELECT event_time, source, event_type, details, risk
-            FROM {EVENTS_TABLE}
-            WHERE entity = '{entity}'
-              AND entity_type = '{etype}'
-              AND event_time BETWEEN '{dfrom}' AND '{dto}'
-            ORDER BY event_time DESC
-            LIMIT 500
-        """)
-        if df.empty:
+        if DEMO_MODE:
             df = _demo_timeline_df(entity)
+        else:
+            # entity comes from a text box: bind it, never format it in
+            df = run_sql(
+                f"""
+                SELECT event_time, source, event_type, details, risk
+                FROM {EVENTS_TABLE}
+                WHERE entity = :entity
+                  AND entity_type = :etype
+                  AND event_time >= :dfrom
+                  AND event_time <  date_add(:dto, 1)
+                ORDER BY event_time DESC
+                LIMIT 500
+                """,
+                {"entity": entity, "etype": etype, "dfrom": dfrom, "dto": dto},
+            )
+            if df is None:
+                return
+            if df.empty:
+                st.info(f"No events for {etype} `{entity}` in the selected range.")
+                return
 
         high = len(df[df["risk"] == "HIGH"]) if "risk" in df.columns else 0
         med  = len(df[df["risk"] == "MED"])  if "risk" in df.columns else 0
@@ -420,7 +530,7 @@ def page_timeline():
                         with col_risk:
                             st.markdown(f"{RISK_ICON.get(risk,'⚪')} `{risk}`")
         else:
-            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.dataframe(df, width="stretch", hide_index=True)
 
 # ── Page: Hunt Board ──────────────────────────────────────────────────────────
 def page_board():
@@ -429,30 +539,28 @@ def page_board():
 
     col_hdr, col_btn = st.columns([4, 1])
     with col_btn:
-        new = st.button("+ New hunt", type="primary", use_container_width=True)
+        new = st.button("+ New hunt", type="primary", width="stretch")
 
     if new or st.session_state.get("show_new_form"):
         st.session_state["show_new_form"] = True
         with st.form("new_hunt", border=True):
             st.markdown("**New hunt**")
-            c1, c2, c3 = st.columns([3, 2, 1])
+            c1, c2 = st.columns([3, 2])
             with c1: title   = st.text_input("Title / hypothesis")
             with c2: tags    = st.text_input("Tags", placeholder="lateral movement, network")
-            with c3: analyst = st.text_input("Analyst", value="m.derela")
+            st.caption(f"Analyst: {current_analyst()}")
             if st.form_submit_button("Create", type="primary") and title:
                 hunt = {
                     "id":       f"HNT-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
                     "title":    title,
                     "status":   "hypothesis",
-                    "analyst":  analyst,
                     "tags":     [t.strip() for t in tags.split(",") if t.strip()],
                     "note":     "",
-                    "updated":  datetime.now().strftime("%Y-%m-%d"),
                     "progress": 0,
                 }
-                save_hunt(hunt)
-                st.session_state["show_new_form"] = False
-                st.rerun()
+                if save_hunt(hunt):
+                    st.session_state["show_new_form"] = False
+                    st.rerun()
 
     hunts_df = load_hunts()
 
@@ -503,13 +611,13 @@ def page_board():
                     btn_cols = st.columns(2)
                     if status in NEXT:
                         with btn_cols[0]:
-                            if st.button(NEXT_LABEL[status], key=f"next_{row['id']}", use_container_width=True):
-                                save_hunt({**row.to_dict(), "status": NEXT[status], "tags": json.loads(row.get("tags","[]"))})
-                                st.rerun()
+                            if st.button(NEXT_LABEL[status], key=f"next_{row['id']}", width="stretch"):
+                                if save_hunt({**row.to_dict(), "status": NEXT[status], "tags": json.loads(row.get("tags","[]"))}):
+                                    st.rerun()
                         with btn_cols[1]:
-                            if st.button("Dismiss", key=f"dis_{row['id']}", use_container_width=True):
-                                save_hunt({**row.to_dict(), "status": "dismissed", "tags": json.loads(row.get("tags","[]"))})
-                                st.rerun()
+                            if st.button("Dismiss", key=f"dis_{row['id']}", width="stretch"):
+                                if save_hunt({**row.to_dict(), "status": "dismissed", "tags": json.loads(row.get("tags","[]"))}):
+                                    st.rerun()
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
